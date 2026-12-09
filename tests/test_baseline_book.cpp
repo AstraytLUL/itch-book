@@ -3,4 +3,6 @@
 #include "itchbook/baseline_book.hpp"
 
 // Placeholder: confirms the header compiles on its own. Replace with real tests.
-TEST(baseline_book, HeaderCompiles) { SUCCEED(); }
+TEST(baseline_book, HeaderCompiles) {
+  SUCCEED();
+}
