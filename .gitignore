@@ -1,0 +1,10 @@
+build/
+data/
+*.gz
+*.NASDAQ_ITCH50
+perf.data*
+compile_commands.json
+.cache/
+.vscode/
+.idea/
+.DS_Store

@@ -1,0 +1,76 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": { "major": 3, "minor": 21, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}"
+    },
+    {
+      "name": "release",
+      "displayName": "Release (-O3 -march=native)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_FLAGS_RELEASE": "-O3 -DNDEBUG",
+        "ITCHBOOK_NATIVE": "ON"
+      }
+    },
+    {
+      "name": "release-latency",
+      "displayName": "Release + rdtsc latency instrumentation",
+      "inherits": "release",
+      "cacheVariables": { "ITCHBOOK_LATENCY": "ON" }
+    },
+    {
+      "name": "debug",
+      "displayName": "Debug (invariant checks on)",
+      "inherits": "base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+    },
+    {
+      "name": "asan",
+      "displayName": "ASan + UBSan",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "ITCHBOOK_SANITIZER": "asan"
+      }
+    },
+    {
+      "name": "tsan",
+      "displayName": "TSan",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "ITCHBOOK_SANITIZER": "tsan"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "release",         "configurePreset": "release" },
+    { "name": "release-latency", "configurePreset": "release-latency" },
+    { "name": "debug",           "configurePreset": "debug" },
+    { "name": "asan",            "configurePreset": "asan" },
+    { "name": "tsan",            "configurePreset": "tsan" }
+  ],
+  "testPresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
+    },
+    { "name": "release", "inherits": "base", "configurePreset": "release" },
+    { "name": "debug",   "inherits": "base", "configurePreset": "debug" },
+    { "name": "asan",    "inherits": "base", "configurePreset": "asan" },
+    {
+      "name": "tsan",
+      "inherits": "base",
+      "configurePreset": "tsan",
+      "filter": { "include": { "label": "concurrency" } }
+    }
+  ]
+}
