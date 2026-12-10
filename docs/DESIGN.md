@@ -77,7 +77,7 @@ Design choices:
 - **Input**: `mmap` with `MAP_POPULATE` and `madvise(MADV_SEQUENTIAL)`. The file is read-only, so the parser is a pointer moving through memory.
 - **Field decoding**: `memcpy` into an integer, then `std::byteswap` (C++23) or `__builtin_bswap`. Casting the buffer to a packed struct is rejected because it is an alignment and strict-aliasing hazard, and the compiler emits the same `movbe` or `bswap` either way.
 - **Dispatch**: a `switch` on the type byte, which compiles to a jump table. The handler is a template parameter, not a virtual interface, so the book update can inline into the parse loop.
-- **Output**: a 32-byte POD event `{type, side, locate, order_ref, new_ref, price, qty, ts}`. This is what crosses the queue in threaded mode.
+- **Output**: a 32-byte POD event `{order_ref, new_ref, qty, price, index, locate, type, side}`, ordered largest field first so there is no padding. `type` is an `enum class EventType : uint8_t` (`Invalid`, `Add`, `Execute`, `Cancel`, `Delete`, `Replace`) and `side` is an `enum class Side : uint8_t`. The ITCH variants collapse in the parser: `A` and `F` become `Add`, `E` and `C` become `Execute`. `index` is the message's position in the file, assigned by the parser, and is used to report differential-test mismatches. The ITCH timestamp is not carried, because the book does not need it. This is what crosses the queue in threaded mode.
 
 ## Order book design
 

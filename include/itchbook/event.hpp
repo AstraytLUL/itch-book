@@ -1,4 +1,5 @@
-// 32-byte POD normalized event {type, side, locate, order_ref, new_ref, price, qty, index}.
+// 32-byte POD normalized event {order_ref, new_ref, qty, price, index, locate, type, side},
+// ordered largest field first so the struct has no padding.
 //
 // Design: docs/DESIGN.md, section "ITCH 5.0 parser".
 // Hot-path code: written by hand (see Milestones table).
