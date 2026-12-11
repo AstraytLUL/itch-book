@@ -1,8 +1,13 @@
 include(FetchContent)
+# DOWNLOAD_EXTRACT_TIMESTAMP only exists in CMake >= 3.24; older versions would read it as a URL.
+set(_gtest_download_opts "")
+if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.24)
+  set(_gtest_download_opts DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+endif()
 FetchContent_Declare(
   googletest
   URL https://github.com/google/googletest/archive/refs/tags/v1.15.2.tar.gz
-  DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+  ${_gtest_download_opts})
 set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
 set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(googletest)
