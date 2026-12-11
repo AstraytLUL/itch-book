@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <type_traits>
 
 #include "itchbook/fast_book.hpp"
 
@@ -113,4 +114,86 @@ TEST(fast_book, UnpreparedSymbolAndOverflowAreCounted) {
   EXPECT_GT(small.table_rehashes(), 0u);
   EXPECT_EQ(small.order_count(), 40u);
   EXPECT_TRUE(small.check_invariants());
+}
+
+// ---------------------------------------------------------------------------
+// Level-depth probe (level_probe.hpp): records d = number of better levels per operation.
+// ---------------------------------------------------------------------------
+
+using itchbook::BasicFastBook;
+using itchbook::DepthHistogram;
+using itchbook::LevelOp;
+
+TEST(level_probe, RecordsTheNumberOfBetterLevels) {
+  BasicFastBook<DepthHistogram> book(1024);
+  book.apply(add(1, Side::Buy, 1000, 10));  // new level, nothing better: d = 0
+  book.apply(add(2, Side::Buy, 1010, 10));  // new best level: d = 0
+  book.apply(add(3, Side::Buy, 1005, 10));  // new level below 1010: d = 1
+  book.apply(add(4, Side::Buy, 1000, 10));  // existing level below 1010 and 1005: d = 2
+  book.apply(del(4));                       // level 1000 keeps order 1: d = 2
+  book.apply(del(2));                       // removes the best level: d = 0
+
+  const DepthHistogram& h = book.probe();
+  EXPECT_EQ(h.count_between(LevelOp::AddNew, 0, 1), 2u);
+  EXPECT_EQ(h.count_between(LevelOp::AddNew, 1, 2), 1u);
+  EXPECT_EQ(h.count_between(LevelOp::AddExisting, 2, 3), 1u);
+  EXPECT_EQ(h.count_between(LevelOp::ReduceKept, 2, 3), 1u);
+  EXPECT_EQ(h.count_between(LevelOp::ReduceRemoved, 0, 1), 1u);
+  EXPECT_EQ(h.summary_all().count, 6u);
+  EXPECT_EQ(h.summary_all().max, 2u);
+}
+
+TEST(level_probe, AsksCountBetterLevelsTheSameWay) {
+  // For asks "better" means lower: a new ask above two existing ones has d = 2.
+  BasicFastBook<DepthHistogram> book(1024);
+  book.apply(add(1, Side::Sell, 1000, 10));
+  book.apply(add(2, Side::Sell, 1001, 10));
+  book.apply(add(3, Side::Sell, 1002, 10));
+  EXPECT_EQ(book.probe().count_between(LevelOp::AddNew, 2, 3), 1u);
+}
+
+TEST(level_probe, QuantilesOfAKnownDistribution) {
+  DepthHistogram h;
+  for (std::size_t d = 0; d < 100; ++d) {  // d = 0..99, once each
+    h.on_level_op(LevelOp::AddExisting, d);
+  }
+  h.on_level_op(LevelOp::AddExisting, 10'000);  // beyond the exact range: overflow bucket
+  const DepthHistogram::Summary s = h.summary(LevelOp::AddExisting);
+  EXPECT_EQ(s.count, 101u);
+  EXPECT_EQ(s.p50, 50u);  // 51 of 101 values are <= 50, the first to reach half
+  EXPECT_EQ(s.p90, 90u);
+  EXPECT_EQ(s.p99, 99u);
+  EXPECT_EQ(s.p999, DepthHistogram::kExactLimit);  // reported as "at least the limit"
+  EXPECT_EQ(s.max, 10'000u);
+  EXPECT_NEAR(s.mean, (4950.0 + 10000.0) / 101.0, 1e-9);
+}
+
+TEST(level_probe, ProbeDoesNotChangeBookResults) {
+  BasicFastBook<DepthHistogram> probed(1024);
+  FastBook plain(1024);
+  for (uint64_t i = 1; i <= 300; ++i) {
+    const Event e = add(i, i % 2 ? Side::Buy : Side::Sell, static_cast<uint32_t>(900 + i % 37), 5);
+    probed.apply(e);
+    plain.apply(e);
+  }
+  for (uint64_t i = 1; i <= 300; i += 4) {
+    probed.apply(del(i));
+    plain.apply(del(i));
+  }
+  std::array<Level, 64> a;
+  std::array<Level, 64> b;
+  for (Side side : {Side::Buy, Side::Sell}) {
+    const std::size_t na = probed.top_levels(1, side, a.data(), a.size());
+    ASSERT_EQ(na, plain.top_levels(1, side, b.data(), b.size()));
+    for (std::size_t i = 0; i < na; ++i) {
+      EXPECT_EQ(a[i], b[i]);
+    }
+  }
+  // The default probe is an empty type stored with [[no_unique_address]], so FastBook pays nothing
+  // for it: same size as a book whose probe is a different empty type.
+  static_assert(std::is_empty_v<itchbook::NoLevelProbe>);
+  struct OtherEmptyProbe {
+    void on_level_op(LevelOp, std::size_t) {}
+  };
+  static_assert(sizeof(FastBook) == sizeof(BasicFastBook<OtherEmptyProbe>));
 }

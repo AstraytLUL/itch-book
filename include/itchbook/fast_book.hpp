@@ -1,6 +1,6 @@
 // FastBook: locate-indexed books, flat order table, sorted-vector aggregated levels.
 //
-// Layout choices, each measured against BaselineBook (see PERF_LOG.md):
+// Layout choices (the speedup over BaselineBook is measured end to end; see PERF_LOG.md):
 //  * books are found by array index on the stock locate, with no hashing;
 //  * all open orders live in one preallocated open-addressing table (flat_hash.hpp);
 //  * each side's price levels are a contiguous sorted std::vector with the BEST level at the
@@ -9,6 +9,9 @@
 //
 // Both sides use the same code: a level's sort key is the price for bids and the bitwise
 // complement of the price for asks, so "best" is always the largest key, at the back.
+//
+// The Probe template parameter observes every level operation (see level_probe.hpp). FastBook
+// uses NoLevelProbe, whose empty call compiles away; analysis tools plug in DepthHistogram.
 //
 // Design: docs/DESIGN.md, section "Order book design".
 #pragma once
@@ -22,16 +25,18 @@
 #include "itchbook/book_common.hpp"
 #include "itchbook/event.hpp"
 #include "itchbook/flat_hash.hpp"
+#include "itchbook/level_probe.hpp"
 
 namespace itchbook {
 
-class FastBook {
+template <typename Probe = NoLevelProbe>
+class BasicFastBook {
  public:
   static constexpr std::size_t kDefaultLevelsPerSide = 64;
 
   // `max_open_orders` sizes the order table so it stays under 50% load without growing.
-  explicit FastBook(std::size_t max_open_orders = std::size_t{1} << 22,
-                    std::size_t levels_per_side = kDefaultLevelsPerSide)
+  explicit BasicFastBook(std::size_t max_open_orders = std::size_t{1} << 22,
+                         std::size_t levels_per_side = kDefaultLevelsPerSide)
       : orders_(max_open_orders * 2), books_(kLocates), levels_per_side_(levels_per_side) {}
 
   // Reserves level storage for a symbol. Called while the stock directory is read, so the
@@ -89,6 +94,8 @@ class FastBook {
   // Deepest a single side has ever been; sizes the per-side reservation.
   std::size_t max_levels_seen() const { return max_levels_seen_; }
 
+  const Probe& probe() const { return probe_; }
+
   // Recomputes every level from the order table and compares: totals must equal the sum of the
   // orders, levels must be strictly sorted, and no level may be empty.
   bool check_invariants() const {
@@ -140,11 +147,14 @@ class FastBook {
     while (i > 0 && levels[i - 1].key > key) {
       --i;
     }
+    // i is now the insertion point, so levels.size() - i levels are better than this price.
     if (i > 0 && levels[i - 1].key == key) {
+      probe_.on_level_op(LevelOp::AddExisting, levels.size() - i);
       levels[i - 1].qty += qty;
       ++levels[i - 1].orders;
       return;
     }
+    probe_.on_level_op(LevelOp::AddNew, levels.size() - i);
     if (levels.size() == levels.capacity()) {
       ++level_growths_;
     }
@@ -168,6 +178,8 @@ class FastBook {
     if (whole_order) {
       --level.orders;
     }
+    probe_.on_level_op(level.orders == 0 ? LevelOp::ReduceRemoved : LevelOp::ReduceKept,
+                       levels.size() - i);
     if (level.orders == 0) {
       levels.erase(levels.begin() + static_cast<std::ptrdiff_t>(i - 1));
     }
@@ -233,6 +245,9 @@ class FastBook {
   std::size_t level_growths_ = 0;
   std::size_t levels_per_side_;
   std::size_t max_levels_seen_ = 0;
+  [[no_unique_address]] Probe probe_;
 };
+
+using FastBook = BasicFastBook<>;
 
 }  // namespace itchbook
