@@ -29,7 +29,7 @@ endfunction()
 
 itchbook_add_test(test_itch_messages  test_itch_messages.cpp)
 itchbook_add_test(test_parser         test_parser.cpp)
-itchbook_add_test(test_baseline_book  test_baseline_book.cpp)
+itchbook_add_test(test_books          test_books.cpp)
 itchbook_add_test(test_fast_book      test_fast_book.cpp)
 itchbook_add_test(test_flat_hash      test_flat_hash.cpp)
 itchbook_add_test(test_histogram      test_histogram.cpp)

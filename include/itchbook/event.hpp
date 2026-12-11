@@ -10,7 +10,10 @@ namespace itchbook {
 
 enum class Side : uint8_t { Buy, Sell };
 
-enum class EventType : uint8_t { Invalid, Add, Execute, Cancel, Delete, Replace };
+// Symbol is not an order event: it carries a stock-directory entry (just the locate) so the book
+// can prepare per-symbol storage. It travels the same path as order events, which keeps the book
+// owned by a single thread in threaded mode.
+enum class EventType : uint8_t { Invalid, Add, Execute, Cancel, Delete, Replace, Symbol };
 
 struct Event {
   uint64_t order_ref, new_ref;  // 16 bytes
