@@ -74,9 +74,6 @@ target_link_libraries(replay PRIVATE itchbook itchbook_flags)
 add_executable(book_stats apps/book_stats.cpp)
 target_link_libraries(book_stats PRIVATE itchbook itchbook_flags)
 
-add_executable(bench_queue apps/bench_queue.cpp)
-target_link_libraries(bench_queue PRIVATE itchbook itchbook_flags)
-
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------

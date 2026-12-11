@@ -29,9 +29,10 @@ jobs:
       - name: Install tools
         run: sudo apt-get update && sudo apt-get install -y ninja-build
 
-      # TSan on Ubuntu 24.04 kernels needs lower ASLR entropy.
-      - name: Lower ASLR entropy for TSan
-        if: matrix.preset == 'tsan'
+      # The sanitizer runtimes reject the high-entropy ASLR of recent kernels: TSan always fails
+      # ("unexpected memory mapping"), ASan fails intermittently (seen locally with Clang 15).
+      - name: Lower ASLR entropy for sanitizers
+        if: matrix.preset == 'tsan' || matrix.preset == 'asan'
         run: sudo sysctl vm.mmap_rnd_bits=28
 
       - name: Configure
