@@ -49,7 +49,9 @@ class BasicFastBook {
     }
   }
 
-  void apply(const Event& e) {
+  // Forced inline: whether GCC inlines this into the replay loop flips with unrelated edits to
+  // the caller (one extra call site cost 20% end to end). The switch is the whole hot path.
+  [[gnu::always_inline]] inline void apply(const Event& e) {
     switch (e.type) {
       case EventType::Add:
         add(e.order_ref, e.locate, e.side, e.price, e.qty);
