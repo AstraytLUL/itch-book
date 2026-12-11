@@ -1,28 +1,41 @@
 #!/usr/bin/env bash
-# Run the full benchmark matrix against an ITCH file and print results.
+# Run the benchmark matrix against an ITCH file and print the median throughput per config.
 #
-#   scripts/run_bench.sh <itch-file> [runs=5]
+#   scripts/run_bench.sh <itch-file> [runs=5] [cpus=2,4]
 #
-# Stage 1 skeleton. Before trusting numbers (see docs/DESIGN.md, "Benchmarking
-# methodology"): set the CPU governor to performance, pin threads, keep the file
-# in page cache, and record compiler / CPU / kernel in README.md.
+# Before trusting numbers (see docs/DESIGN.md, "Benchmarking methodology"): keep the file on a
+# native Linux filesystem (not /mnt/c), have it in page cache (the first run warms it), use a
+# release build, close other heavy programs, and record compiler / CPU / kernel in README.md.
+# Throughput is wall-clock for parse + book update, with the file already mapped.
 set -euo pipefail
 
-FILE="${1:?usage: $0 <itch-file> [runs]}"
+FILE="${1:?usage: $0 <itch-file> [runs] [cpus]}"
 RUNS="${2:-5}"
+CPUS="${3:-2,4}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="$ROOT/build/release/replay"
 
 [[ -x "$BIN" ]] || { echo "build first: cmake --preset release && cmake --build --preset release"; exit 1; }
 
-echo "# $(date -u +%FT%TZ)  file=$(basename "$FILE")  runs=$RUNS"
-echo "# compiler: $(${CXX:-c++} --version | head -1)"
+echo "# $(date -u +%FT%TZ)  file=$FILE  runs=$RUNS  cpus=$CPUS"
+echo "# compiler: $(grep -m1 CMAKE_CXX_COMPILER: "$ROOT/build/release/CMakeCache.txt" | cut -d= -f2)"
+echo "# cpu:      $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs)"
 echo "# kernel:   $(uname -srm)"
 
-for cfg in "baseline inline" "pooled inline" "fast inline" "fast threaded"; do
-  set -- $cfg
+# Prints "median_seconds median_Mmsgs" for one configuration.
+bench() {
+  local book="$1" mode="$2" times=()
   for ((i = 1; i <= RUNS; i++)); do
-    echo "== book=$1 mode=$2 run=$i"
-    "$BIN" "$FILE" --book "$1" --mode "$2" || true
+    times+=("$("$BIN" "$FILE" --book "$book" --mode "$mode" --cpus "$CPUS" | awk '/^time/ {print $2}')")
   done
+  printf '%s\n' "${times[@]}" | sort -n | awk -v n="$RUNS" -v msgs="$MSGS" '
+    {t[NR]=$1} END {m=t[int((n+1)/2)]; printf "median %.3f s  (%.1f M msgs/s)   min %.3f  max %.3f\n", m, msgs/m/1e6, t[1], t[n]}'
+}
+
+MSGS="$("$BIN" "$FILE" --book count | awk '/^messages/ {print $2}')"
+echo "# messages: $MSGS"
+for cfg in "count inline" "baseline inline" "baseline threaded" "fast inline" "fast threaded"; do
+  set -- $cfg
+  printf '%-10s %-9s ' "$1" "$2"
+  bench "$1" "$2"
 done
