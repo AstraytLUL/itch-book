@@ -8,6 +8,18 @@ The project is a C++20 engine that replays a full day of NASDAQ TotalView-ITCH 5
 
 Target CV line: "C++20 ITCH 5.0 feed handler and order book: replays a full trading day at N M msgs/sec, p99 book update X ns, lock-free SPSC handoff, zero heap allocation on the hot path." N and X are measured at the end, not chosen in advance.
 
+Outcome (Dec 12, 2026): built and measured on the full day `01302019.NASDAQ_ITCH50` (368M messages):
+- **Throughput:** 16.9M msgs/s threaded and 14.4M inline, against 5.0M for the baseline.
+- **Latency:** p99 book update of 331 ns, against 961 ns for the baseline.
+- **Correctness:** the differential test matches the baseline on every event.
+
+Where the result differs from this plan, the text below has been corrected. The main differences:
+- **Threaded is faster than inline,** the opposite of the prediction.
+- **Memory:** price-level vectors may grow on the hot path, and the growth is counted.
+- **Not built:** the pooled baseline, the queue comparison benchmark and fuzzing.
+
+Numbers and reasoning are in `PERF_LOG.md`.
+
 Goals:
 
 - Correct book reconstruction for all symbols, verified against an independent reference implementation
@@ -40,16 +52,16 @@ The pipeline has four stages (file, parser, queue, book builder) and runs in two
 
 &#91;embedded content: pipeline · 4 stages, 2 threads, inline bypass\]
 
-In threaded mode the parser and the book builder run on separate pinned cores and share only the ring buffer. In inline mode the parser calls the book update directly on one thread, which is the faster configuration for file replay and the reference point for what the queue costs.
+In threaded mode the parser and the book builder run on separate pinned cores and share only the ring buffer. In inline mode the parser calls the book update directly on one thread. Inline was expected to be faster for file replay, but threaded measured 15% faster (`PERF_LOG.md` §4).
 
 - **Shared state**: none besides the queue's two indices and its slots. Books and the order table are owned by the book thread.
 - **Backpressure**: when the ring is full the parser spins. Dropping events is never allowed, since a single lost message corrupts the book for the rest of the day.
-- **Shutdown**: the parser pushes an end-of-stream event; the book thread drains the ring, then prints the summary and histograms.
+- **Shutdown**: when the parser finishes, it sets an atomic `done` flag with release ordering. The book thread drains the ring until it is empty and the flag is set, then prints the summary and histograms. No end-of-stream event is needed.
 - **Compile-time wiring**: parser, book type, and sink are template parameters, so both modes and both book implementations share one code path with no virtual calls.
 
 ## ITCH 5.0 parser
 
-The parser walks an mmap'd file and turns each ITCH message into a fixed-size normalized event with no copies and no allocation. Field layouts below are from memory and must be checked against the official ITCH 5.0 spec PDF before coding.
+The parser walks an mmap'd file and turns each ITCH message into a fixed-size normalized event with no copies and no allocation. The field layouts were checked against the official ITCH 5.0 spec PDF (`docs/ITCH50_REFERENCE.md`). Per-type message counts on the full day match an independent Python count exactly.
 
 Format facts the design relies on:
 
@@ -62,7 +74,7 @@ Messages handled:
 
 | Type | Meaning | Book action |
 | --- | --- | --- |
-| R | Stock directory | Map stock locate to symbol |
+| R | Stock directory | Sent to the book as a `Symbol` event; FastBook reserves that locate's level vectors |
 | S | System event | Mark start and end of trading |
 | A, F | Add order (F carries an MPID) | Insert order |
 | E, C | Order executed (C with a price) | Reduce or remove order |
@@ -77,7 +89,7 @@ Design choices:
 - **Input**: `mmap` with `MAP_POPULATE` and `madvise(MADV_SEQUENTIAL)`. The file is read-only, so the parser is a pointer moving through memory.
 - **Field decoding**: `memcpy` into an integer, then `std::byteswap` (C++23) or `__builtin_bswap`. Casting the buffer to a packed struct is rejected because it is an alignment and strict-aliasing hazard, and the compiler emits the same `movbe` or `bswap` either way.
 - **Dispatch**: a `switch` on the type byte, which compiles to a jump table. The handler is a template parameter, not a virtual interface, so the book update can inline into the parse loop.
-- **Output**: a 32-byte POD event `{order_ref, new_ref, qty, price, index, locate, type, side}`, ordered largest field first so there is no padding. `type` is an `enum class EventType : uint8_t` (`Invalid`, `Add`, `Execute`, `Cancel`, `Delete`, `Replace`) and `side` is an `enum class Side : uint8_t`. The ITCH variants collapse in the parser: `A` and `F` become `Add`, `E` and `C` become `Execute`. `index` is the message's position in the file, assigned by the parser, and is used to report differential-test mismatches. The ITCH timestamp is not carried, because the book does not need it. This is what crosses the queue in threaded mode.
+- **Output**: a 32-byte POD event `{order_ref, new_ref, qty, price, index, locate, type, side}`, ordered largest field first so there is no padding. `type` is an `enum class EventType : uint8_t` (`Invalid`, `Add`, `Execute`, `Cancel`, `Delete`, `Replace`, `Symbol`). `Symbol` carries stock-directory entries through the queue, so only the book thread ever touches the book. `side` is an `enum class Side : uint8_t`. The ITCH variants collapse in the parser: `A` and `F` become `Add`, `E` and `C` become `Execute`. `index` is the message's position in the file, assigned by the parser, and is used to report differential-test mismatches. The ITCH timestamp is not carried, because the book does not need it. This is what crosses the queue in threaded mode.
 
 ## Order book design
 
@@ -89,7 +101,7 @@ Each symbol's book is an order table keyed by order reference plus two sorted si
 
 - **Book lookup**: a flat vector of books indexed by stock locate. Locates are small dense integers, so finding a symbol's book is one array index with no hashing.
 - **Order table**: one global open-addressing hash table (linear probing, power-of-two capacity, preallocated) from order ref to a 24-byte `Order {ref, price, qty, locate, side}`. One table for all symbols works because ITCH order refs are unique across the day.
-- **Price levels**: a contiguous sorted `std::vector<Level {price, total_qty, order_count}>` per side with the best price at the back. Most activity happens near the top of the book, so a linear scan from the back usually ends within a few elements and inserts shift very little memory.
+- **Price levels**: a contiguous sorted `std::vector` of 16-byte levels `{key, order_count, total_qty}` per side with the best price at the back. The key is the price for bids and `~price` for asks, so ascending key order puts the best level at the back on both sides and one code path serves both. Most activity happens near the top of the book, so a linear scan from the back usually ends within a few elements and inserts shift very little memory.
 - **Aggregated levels only**: a level stores total quantity and order count, not a FIFO queue of orders. Rebuilding displayed depth does not need queue order, and dropping it removes a pointer chase per update.
 
 | Operation | Baseline | Optimized |
@@ -113,31 +125,31 @@ Invariants checked in debug builds: a level's total equals the sum of its orders
 
 The queue is a bounded, wait-free, single-producer single-consumer ring of 32-byte events, used to hand events from the parser thread to the book thread.
 
-For file replay, the queue makes the pipeline slower than running parser and book inline on one thread, because it adds cross-core cache traffic and removes inlining. It is in the design because it models the feed-thread to strategy-thread split of a live system, and the repo reports both modes side by side. Saying this unprompted in an interview is worth more than a queue that looks free.
+The prediction was that, for file replay, the queue would make the pipeline slower than running parser and book inline on one thread, because it adds cross-core cache traffic and removes inlining. The measurement says otherwise: with FastBook, threaded mode is 15% faster. The unverified hypothesis is that the parser streams 10 GiB through the caches and evicts the book's working set when both run on one core (`PERF_LOG.md` §4). The queue is in the design because it models the feed-thread to strategy-thread split of a live system, and the repo reports both modes side by side.
 
 Design:
 
 - **Storage**: a power-of-two array allocated once, indexed with `idx & (capacity - 1)`.
-- **Indices**: `std::atomic<uint64_t>` head (consumer-owned) and tail (producer-owned), each on its own cache line via `alignas(std::hardware_destructive_interference_size)` to prevent false sharing.
+- **Indices**: `std::atomic<uint64_t>` head (consumer-owned) and tail (producer-owned), each on its own cache line via `alignas(64)` to prevent false sharing (`std::hardware_destructive_interference_size` is avoided because GCC warns that its value can differ between compiler flags).
 - **Memory ordering**: each side loads its own index with `relaxed`, loads the other side's index with `acquire`, and publishes with `release`. `seq_cst` is not needed because there is a single writer per index and no ordering between the two indices is required.
 - **Cached indices**: the producer keeps a local copy of head and only reloads the atomic when the ring looks full; the consumer does the same with tail. This removes most cross-core cache line transfers on the fast path.
 - **Batching**: `try_pop_n` drains up to N events per call so the consumer touches the shared tail once per batch.
 - **Waiting**: busy spin with `_mm_pause`, no blocking or futex. Both threads are pinned to separate physical cores.
 
-Comparison points for the benchmark: a `std::mutex` plus `std::deque` queue, `boost::lockfree::spsc_queue`, and the inline single-thread mode.
+Comparison point for the benchmark: the inline single-thread mode. Comparisons against a `std::mutex` plus `std::deque` queue and against `boost::lockfree::spsc_queue` were left out of scope.
 
 ## Memory management
 
-The optimized path performs zero heap allocations after startup: every structure is sized and allocated before the first message is processed.
+The order table, the ring buffer and the histograms are sized and allocated before the first message is processed. Price-level vectors are reserved per symbol and may grow; the growth is counted and reported.
 
-- **Order table**: one allocation sized from a pre-scan or a configured upper bound on live orders, kept below roughly 50% load. No rehash during replay.
-- **Price levels**: each side's vector reserves a fixed capacity up front. Growth past it is allowed but counted, and the count is reported so the "zero allocation" claim is checked, not assumed.
+- **Order table**: one allocation sized from a configured upper bound on live orders (default 2²² orders, so 2²³ slots), kept below 50% load. Measured: it never rehashes during the full day.
+- **Price levels**: each side's vector reserves 64 levels when the symbol appears. Growth past that is allowed but counted. Measured: 4,103 growth events in the full day. Reserving 256 levels cuts growth to 291 events, but changed neither throughput nor p99 (`PERF_LOG.md` §6), so 64 stays. Truly zero growth would need 4,096 levels per side for every symbol, about 1.1 GB.
 - **Ring buffer**: allocated once.
 - **Huge pages**: the order table is the largest random-access structure, so it is a candidate for `madvise(MADV_HUGEPAGE)` to cut TLB misses. Treat this as an experiment with a measured result, not a default.
 
-A standalone memory pool is not needed in the optimized design, because orders live inline in the hash table. To still isolate the allocator effect, the baseline gets a third configuration: the same `std::map` and `std::unordered_map` backed by a `std::pmr` pool resource. That gives three points (malloc, pooled, flat) and shows how much of the gain is allocation and how much is layout.
+A standalone memory pool is not needed in the optimized design, because orders live inline in the hash table. A third baseline configuration, backed by a `std::pmr` pool, would separate the allocator's effect from the layout's. It was left out of scope.
 
-Verification: a global `operator new` override that counts calls, asserted to be zero between replay start and end in the optimized build.
+Verification: instead of counting calls with a global `operator new` override, FastBook counts its own growth events (table rehashes and level-vector growth), and `replay` prints both.
 
 ## Benchmarking methodology
 
@@ -147,15 +159,15 @@ The repo reports two headline numbers, end-to-end throughput and per-message lat
 | --- | --- |
 | Throughput (msgs/sec) | Wall-clock time for a full-day replay with the file already in page cache, median of at least 5 runs |
 | Book update latency (p50, p99, p99.9) | `rdtsc` before and after each book update, recorded into a preallocated histogram, converted to ns with a calibrated TSC frequency |
-| Queue latency | Timestamp at push and at pop, same histogram |
-| Hardware counters | `perf stat` for cache misses, branch misses, and instructions per message |
+| Queue latency | Not measured |
+| Hardware counters | Not measured: `perf` counters are unavailable under WSL2 |
 
-Configurations compared: baseline, baseline with pooled allocator, optimized inline, and optimized threaded with each queue variant.
+Configurations compared: parse only, baseline inline and threaded, and optimized inline and threaded.
 
 Rules that keep the numbers defensible:
 
 - Build with `-O3 -march=native`, and state the compiler version, CPU model, and kernel in the README
-- Pin threads with `taskset` or `pthread_setaffinity_np`, and set the CPU governor to performance
+- Pin threads with `pthread_setaffinity_np` (`--cpus A,B`). WSL2 does not expose the CPU governor. Instead, every comparison between two builds interleaves their runs, because the machine drifts by about 5% over an hour
 - Warm up before measuring, and exclude the mmap page-in from timed regions
 - Report percentiles, never the mean alone. Timing overhead of `rdtsc` itself (tens of cycles) is measured and stated
 - Keep latency instrumentation behind a compile-time flag, so throughput runs do not pay for it
@@ -169,9 +181,9 @@ Correctness rests on differential testing: the optimized book must match the bas
 
 - **Unit tests** (GoogleTest or Catch2): each message type against a hand-built book, parser decoding of hand-encoded byte arrays, queue wraparound and full or empty edges.
 - **Differential test**: replay the same file through `BaselineBook` and `FastBook`, and compare best bid, best ask, and top 5 levels for every symbol every N messages and at end of day. Any mismatch prints the message index for replay.
-- **Property test for the queue**: producer pushes a known sequence from one thread, consumer checks it arrives complete and in order, run for billions of items with randomized batch sizes.
+- **Property test for the queue**: producer pushes a known sequence from one thread, consumer checks it arrives complete and in order, 20M items with randomized batch sizes. Under TSan, a deliberately weakened copy of the queue is reported as a race, which confirms the test can catch one.
 - **Sanitizers in CI**: ASan and UBSan on the full unit and differential suites, TSan on the queue tests. Lock-free code that passes tests but fails TSan is treated as broken.
-- **Fuzzing (optional)**: libFuzzer on the parser with truncated and corrupted input, to confirm it never reads past the mapped region.
+- **Fuzzing (not done)**: libFuzzer on the parser. Instead, unit tests cut a message at every possible length and check that it is reported as truncated.
 
 Generated code gets the same treatment as hand-written code: nothing merges without passing the differential test and sanitizers.
 
@@ -189,10 +201,13 @@ itch-book/
     fast_book.hpp
     flat_hash.hpp        # open-addressing order table
     spsc_queue.hpp
-    histogram.hpp        # latency recording
+    histogram.hpp        # TSC timing and latency histogram
+    level_probe.hpp      # level-depth measurement hook for FastBook
+    book_common.hpp      # Level, BookStats, BookHandler
+    mapped_file.hpp      # RAII mmap
   apps/
-    replay.cpp           # CLI: file, mode, book type
-    bench_queue.cpp
+    replay.cpp           # CLI: file, mode, book type; latency table in release-latency
+    book_stats.cpp       # level-depth distribution
   tests/
   scripts/               # run_bench.sh, download_sample.sh
   PERF_LOG.md
