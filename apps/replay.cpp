@@ -3,8 +3,8 @@
 //   replay <file> [--mode inline|threaded] [--book count|baseline|fast]
 //                 [--limit-mb N] [--populate] [--cpus A,B]
 //
-// inline:   one thread parses and updates the book directly (the faster configuration for file
-//           replay, and the reference point for what the queue costs).
+// inline:   one thread parses and updates the book directly (the reference point for what the
+//           queue costs; measured slower than threaded for FastBook, see PERF_LOG.md §4).
 // threaded: the parser thread pushes events through an SPSC queue to a book thread.
 // --book count only parses and tallies events (no book).
 // --limit-mb N replays only the first N MiB (the cut message is reported as truncated).
